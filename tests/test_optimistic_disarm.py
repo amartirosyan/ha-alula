@@ -233,8 +233,6 @@ async def test_ack_sets_disarmed_now_then_rest_confirms() -> None:
     c.get_panel_status = AsyncMock(return_value=_panel("stay"))
     c.request_panel_status = AsyncMock()
     c.fetch_zone_statuses = AsyncMock(return_value=[])
-    c._ws.closed = False
-    type(c).ws_connected = property(lambda self: True)
     panel = await coord._async_update_data()
     assert panel.arm_state == ArmState.DISARMED
 

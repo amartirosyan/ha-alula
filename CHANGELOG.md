@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.4
+
+A short network drop could kill the WebSocket and leave the alarm panel and every zone unavailable until the integration was reloaded. The receive loop logged `Cannot write to closing transport` and exited without dropping the socket. aiohttp still reported that socket as open, so each later poll wrote to it, failed the same way, and never reconnected.
+
+- A dead or closing socket is dropped when the reader exits or a write fails, then reopened with backoff (2 seconds, doubling up to 60).
+- REST polling keeps the alarm state available when the WebSocket is down. Zones refresh once the socket is back.
+- An HTTP timeout or dropped connection replaces the client session so the next poll is not stuck on the old connector.
+- Arm, disarm, and bypass commands are unchanged. PINs and tokens are still redacted in logs.
+
 ## 0.2.3
 
 Supervised live test on a Concord 4 with BAT-Connect, Nov 21 2026, two windows open. With the keypad on its BYPASS / CANCEL prompt, `forceArm` was ACKed but did not arm, and a repeated `armingLevel` write did not arm either. `zoneBypass` for each open zone, sent while the prompt was up, armed Stay (silent exit, no entry delay) 8 to 15 s later with nobody touching the keypad (7:48:37 AM and 9:42:24 AM PT). `zoneBypass` sent while disarmed, before the arm request, does not take. The keypad chirps briefly at the prompt; that can't be avoided.
