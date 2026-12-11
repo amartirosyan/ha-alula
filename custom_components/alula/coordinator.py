@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from datetime import timedelta
-
-import asyncio
 
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -20,7 +19,7 @@ from .fast_refresh import (
     OptimisticHold,
 )
 from .pyalula import AlarmPanel, AlulaClient, ArmState
-from .pyalula.client import AlulaApiError, AlulaAuthError
+from .pyalula.client import AlulaApiError, AlulaAuthError, safe_error_text
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -47,6 +46,7 @@ class AlulaCoordinator(DataUpdateCoordinator[AlarmPanel]):
         self._client = client
         self._panel_id = panel_id
         self._client.on_arm_state_change = self._on_arm_state_change
+        self._client.on_ws_connect = self._on_ws_connect
         # One update at a time: the normal poll, a requested refresh and a
         # quick follow-up refresh must not overlap on the WebSocket.
         self._update_lock = asyncio.Lock()
@@ -90,7 +90,9 @@ class AlulaCoordinator(DataUpdateCoordinator[AlarmPanel]):
     def _command_timed_out(self) -> None:
         self._command_timer = None
         if self._command.end():
-            _LOGGER.info("Alula command got no panel ACK/NAK within %.0f s", COMMAND_TIMEOUT)
+            _LOGGER.info(
+                "Alula command got no panel ACK/NAK within %.0f s", COMMAND_TIMEOUT
+            )
             self.async_update_listeners()
 
     def _status_marker(self):
@@ -151,14 +153,24 @@ class AlulaCoordinator(DataUpdateCoordinator[AlarmPanel]):
         self.hass.async_create_task(self.async_request_refresh())
 
     async def _async_delay_refresh(self) -> None:
-        """Light refresh during a delay: panelStatus + REST, zones kept."""
+        """Light refresh during a delay: panelStatus + REST, zones kept.
+
+        REST still runs when the WebSocket is down so the arm state updates.
+        """
         async with self._update_lock:
             try:
                 await self._client.request_panel_status()
                 await asyncio.sleep(DELAY_STATUS_WAIT)
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:
+                _LOGGER.debug(
+                    "Alula delay panelStatus failed: %s", safe_error_text(err)
+                )
+            try:
                 panel = await self._client.get_panel_status(panel_id=self._panel_id)
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.debug("Alula delay refresh failed: %s", err)
+            except Exception as err:
+                _LOGGER.debug("Alula delay refresh failed: %s", safe_error_text(err))
                 return
         self.async_set_updated_data(self._apply_hold(panel))
 
@@ -182,7 +194,13 @@ class AlulaCoordinator(DataUpdateCoordinator[AlarmPanel]):
         if self._command_timer is not None:
             self._command_timer.cancel()
             self._command_timer = None
+        self._client.on_ws_connect = None
         await super().async_shutdown()
+
+    @callback
+    def _on_ws_connect(self) -> None:
+        """A dropped socket is up again; refresh zones without waiting for the poll."""
+        self.hass.async_create_task(self.async_request_refresh())
 
     def _on_arm_state_change(self) -> None:
         """Called by the client when a keypad push indicates an arm state transition."""
@@ -194,29 +212,41 @@ class AlulaCoordinator(DataUpdateCoordinator[AlarmPanel]):
             return await self._async_fetch()
 
     async def _async_fetch(self) -> AlarmPanel:
+        """REST arm state first. A dead socket must not fail that poll."""
         try:
             # Poll arm state via REST (also caches panel ID needed for WS)
             panel = await self._client.get_panel_status(panel_id=self._panel_id)
-
-            # Ensure WebSocket is up (zone state + arm/disarm commands)
-            if not self._client.ws_connected:
-                await self._client.connect_ws()
-
-            # Ask for panelStatus (exit/entry delay); the reply lands while
-            # the zone read below waits for its responses.
-            await self._client.request_panel_status(device_id=panel.id)
-
-            # Refresh zone state via WebSocket
-            zones = await self._client.fetch_zone_statuses(device_id=panel.id)
-            panel.zones = zones
-            panel.apply_status(self._client.panel_status, time.time())
-            self._apply_hold(panel)
-
-            return panel
-
         except AlulaAuthError as err:
             raise UpdateFailed(f"Alula authentication failed: {err}") from err
         except AlulaApiError as err:
+            # Transport failures already dropped the socket inside the client.
             raise UpdateFailed(f"Alula API error: {err}") from err
         except Exception as err:
+            await self._client.recover_after_failure()
             raise UpdateFailed(f"Unexpected error: {err}") from err
+
+        try:
+            await self._refresh_zones(panel)
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:
+            # Failing the whole update here is what left every entity
+            # unavailable after a closing WebSocket. Keep the REST snapshot.
+            _LOGGER.warning(
+                "Alula realtime refresh failed; REST state kept: %s",
+                safe_error_text(err),
+            )
+            self._client.drop_failed_socket()
+
+        panel.apply_status(self._client.panel_status, time.time())
+        return self._apply_hold(panel)
+
+    async def _refresh_zones(self, panel: AlarmPanel) -> None:
+        """Zone and delay state over the WebSocket. Raises if that read fails."""
+        if not self._client.ws_connected:
+            await self._client.connect_ws()
+        if not self._client.ws_connected:
+            return
+        # panelStatus reply lands while the zone read waits for its responses.
+        await self._client.request_panel_status(device_id=panel.id)
+        panel.zones = await self._client.fetch_zone_statuses(device_id=panel.id)

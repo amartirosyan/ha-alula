@@ -146,7 +146,7 @@ With more than one Alula panel configured, add `entity_id` of that panel when yo
 
 ## pyalula
 
-The integration vendors its own copy of the Alula client at `custom_components/alula/pyalula` (version 0.2.2). Home Assistant does not install `pyalula` from PyPI.
+The integration vendors its own copy of the Alula client at `custom_components/alula/pyalula` (version 0.2.4). Home Assistant does not install `pyalula` from PyPI.
 
 The same client still lives at the repository root for local use:
 

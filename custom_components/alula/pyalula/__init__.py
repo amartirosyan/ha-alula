@@ -8,6 +8,6 @@ PyPI release. Keep those two copies identical.
 from .client import AlulaClient
 from .models import AlarmPanel, ArmState, PanelStatus, Zone, ZoneType
 
-__version__ = "0.2.3"
+__version__ = "0.2.4"
 
 __all__ = ["AlarmPanel", "AlulaClient", "ArmState", "PanelStatus", "Zone", "ZoneType"]

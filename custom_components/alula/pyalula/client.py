@@ -9,7 +9,9 @@ Arm / disarm:    WebSocket write         →  wss://api.alula.net/ws/v1
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import re
 import time
 import uuid
 from typing import Any
@@ -58,6 +60,11 @@ PROTEST_ANSWER_DELAY = 3.0
 PROTEST_REPLY_TIMEOUT = 6.0
 # Pause after the reply so the keypad BYPASS prompt is up before bypassing.
 PROTEST_SETTLE_DELAY = 1.0
+# After the reader dies or a write hits a closing transport, wait this long
+# before the first reconnect, then double up to the cap. A brief network drop
+# recovers on its own; a down cloud is not hammered.
+WS_RECONNECT_MIN = 2.0
+WS_RECONNECT_MAX = 60.0
 
 # Life-safety zones are never auto-bypassed by force arm. An explicit
 # set_zone_bypass() call can still target them.
@@ -84,6 +91,11 @@ _SECRET_LOG_KEYS = frozenset({
 # Named helix objects whose whole body is a code list (sendMfd payloads).
 _SECRET_PAYLOAD_NAMES = frozenset({"userpin", "duresspin"})
 _REDACTED = "***"
+# Query values and bearer tokens that must never reach a log line.
+_SECRET_QUERY = re.compile(
+    r"(?i)(access_token|refresh_token|client_secret|password|pin)=([^&\s\"']+)"
+)
+_SECRET_BEARER = re.compile(r"(?i)(bearer\s+)\S+")
 
 
 def _is_secret_key(key: Any, item: Any) -> bool:
@@ -92,6 +104,12 @@ def _is_secret_key(key: Any, item: Any) -> bool:
         return True
     # Any list-valued *pin* / *code* field is treated as a code (e.g. digit arrays).
     return isinstance(item, list) and ("pin" in lowered or "code" in lowered)
+
+
+def safe_error_text(exc: BaseException) -> str:
+    """Exception text safe to log. Never includes a PIN, password, or token."""
+    text = _SECRET_QUERY.sub(r"\1=***", str(exc))
+    return _SECRET_BEARER.sub(r"\1***", text)
 
 
 def _redact(value: Any) -> Any:
@@ -208,6 +226,78 @@ def _panel_reply(msg: dict) -> tuple[str | None, str | None, str]:
     return request_id, cmdrsp, ", ".join(reasons)
 
 
+def _socket_usable(ws: object) -> bool:
+    """True when a send on this socket can succeed.
+
+    aiohttp leaves ``ClientWebSocketResponse.closed`` False while the
+    transport is closing. ``WebSocketWriter`` then raises
+    ``ClientConnectionResetError`` ("Cannot write to closing transport").
+    When that happens from the reader's automatic pong, the exception leaves
+    ``receive()`` before ``closed`` is set, so a ``.closed`` check keeps
+    reusing the dead socket.
+    """
+    if ws is None:
+        return False
+    try:
+        if ws.closed:  # type: ignore[attr-defined]
+            return False
+    except Exception:
+        return False
+    if getattr(ws, "_closing", False):
+        return False
+    writer = getattr(ws, "_writer", None)
+    if writer is not None and getattr(writer, "_closing", False):
+        return False
+    transport = getattr(writer, "transport", None) if writer is not None else None
+    is_closing = getattr(transport, "is_closing", None)
+    if callable(is_closing):
+        try:
+            if is_closing():
+                return False
+        except Exception:
+            return False
+    return True
+
+
+def _abort_ws(ws: object) -> None:
+    """Release a socket aiohttp may still report as open. Never awaits."""
+    if ws is None:
+        return
+    set_closed = getattr(ws, "_set_closed", None)
+    if callable(set_closed):
+        try:
+            set_closed()
+        except Exception:
+            _LOGGER.debug("Alula WebSocket mark-closed failed", exc_info=True)
+    response = getattr(ws, "_response", None)
+    if response is not None:
+        closer = getattr(response, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception:
+                _LOGGER.debug("Alula WebSocket response close failed", exc_info=True)
+    writer = getattr(ws, "_writer", None)
+    transport = getattr(writer, "transport", None) if writer is not None else None
+    if writer is not None:
+        try:
+            writer._closing = True
+        except Exception:
+            pass
+    if transport is not None:
+        try:
+            is_closing = getattr(transport, "is_closing", None)
+            if not callable(is_closing) or not is_closing():
+                transport.close()
+        except Exception:
+            _LOGGER.debug("Alula WebSocket transport close failed", exc_info=True)
+    try:
+        if getattr(ws, "closed", False) is False:
+            ws.closed = True  # type: ignore[attr-defined]
+    except Exception:
+        pass
+
+
 class AlulaAuthError(Exception):
     """Invalid credentials or expired token."""
 
@@ -236,6 +326,11 @@ class AlulaClient:
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._ws_task: asyncio.Task | None = None
         self._ws_ready: asyncio.Event = asyncio.Event()
+        self._ws_lock = asyncio.Lock()
+        self._reconnect_task: asyncio.Task | None = None
+        self._shutting_down = False
+        self._ws_backoff = WS_RECONNECT_MIN
+        self._ws_retry_after = 0.0
 
         # Token state
         self._access_token: str | None = None
@@ -259,6 +354,8 @@ class AlulaClient:
 
         # Optional callback fired when keypad indicates an arm state transition
         self.on_arm_state_change: callable | None = None
+        # Optional callback fired after a dropped socket is connected again.
+        self.on_ws_connect: callable | None = None
 
         # Latest helix panelStatus (exit/entry delay); see PanelStatus.
         self._panel_status: PanelStatus | None = None
@@ -278,8 +375,16 @@ class AlulaClient:
 
     @property
     def ws_connected(self) -> bool:
-        """Whether the WebSocket is currently open."""
-        return self._ws is not None and not self._ws.closed
+        """Whether a write on the current WebSocket can succeed.
+
+        ``ClientWebSocketResponse.closed`` stays False while the transport is
+        closing. The receive task finishing, or the transport reporting
+        ``is_closing()``, means the socket is dead and must be replaced.
+        """
+        if not _socket_usable(self._ws):
+            return False
+        task = self._ws_task
+        return task is None or not task.done()
 
     # ------------------------------------------------------------------
     # Context manager
@@ -292,16 +397,30 @@ class AlulaClient:
         await self.close()
 
     async def close(self) -> None:
-        if self._ws_task:
-            self._ws_task.cancel()
-            try:
-                await self._ws_task
-            except asyncio.CancelledError:
-                pass
-        if self._ws and not self._ws.closed:
-            await self._ws.close()
-        if self._session and not self._session.closed:
-            await self._session.close()
+        self._shutting_down = True
+        self.on_ws_connect = None
+        await self._cancel_task(self._reconnect_task)
+        self._reconnect_task = None
+        ws = self._ws
+        task = self._ws_task
+        self._ws = None
+        self._ws_task = None
+        await self._cancel_task(task)
+        _abort_ws(ws)
+        await self._reset_http_session()
+
+    def drop_failed_socket(self) -> None:
+        """Forget a socket that can no longer be written.
+
+        Safe when nothing is open. A failed poll must call this so the next
+        poll opens a new socket instead of writing to a closing transport.
+        """
+        self._drop_ws(self._ws)
+
+    async def recover_after_failure(self) -> None:
+        """Drop a dead socket and HTTP session so a later poll can reconnect."""
+        self.drop_failed_socket()
+        await self._reset_http_session()
 
     # ------------------------------------------------------------------
     # Authentication
@@ -357,20 +476,31 @@ class AlulaClient:
 
     async def _token_request(self, payload: dict) -> dict:
         url = self._base_url + PATH_TOKEN
-        async with self._get_session().post(
-            url,
-            data=payload,
-            headers={"Accept": "application/json"},
-            timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT),
-        ) as resp:
-            if resp.status == 400:
-                body = await resp.json()
-                raise AlulaAuthError(
-                    f"Auth failed: {body.get('error_description', body)}"
-                )
-            if not resp.ok:
-                raise AlulaApiError(f"Token endpoint returned {resp.status}")
-            return await resp.json()
+        try:
+            async with self._get_session().post(
+                url,
+                data=payload,
+                headers={"Accept": "application/json"},
+                timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT),
+            ) as resp:
+                if resp.status == 400:
+                    body = await resp.json()
+                    raise AlulaAuthError(
+                        f"Auth failed: {body.get('error_description', body)}"
+                    )
+                if not resp.ok:
+                    raise AlulaApiError(f"Token endpoint returned {resp.status}")
+                return await resp.json()
+        except asyncio.CancelledError:
+            raise
+        except (AlulaAuthError, AlulaApiError):
+            raise
+        except (aiohttp.ClientError, TimeoutError, OSError) as err:
+            await self._reset_http_session()
+            self.drop_failed_socket()
+            raise AlulaApiError(
+                f"Alula request failed: {safe_error_text(err)}"
+            ) from err
 
     # ------------------------------------------------------------------
     # REST: panel status
@@ -426,34 +556,108 @@ class AlulaClient:
     # WebSocket: connect + receive loop
     # ------------------------------------------------------------------
 
-    async def connect_ws(self) -> None:
-        """Open the WebSocket, wait for ready, then subscribe to device channels."""
-        await self._maybe_refresh_token()
-        if self._ws and not self._ws.closed:
+    async def connect_ws(self, *, ignore_backoff: bool = False) -> None:
+        """Open the WebSocket, wait for ready, then subscribe to device channels.
+
+        A closing or half-dead socket is replaced. Background polls pass
+        ``ignore_backoff=False`` so a down cloud is retried with backoff.
+        Arm, disarm, and bypass pass through ``_ensure_ws``, which reconnects
+        immediately.
+        """
+        if self.ws_connected:
             return
+        # A closing transport stays referenced with .closed False. Drop it
+        # before any backoff wait so nothing writes to it.
+        if self._ws is not None:
+            self._drop_ws(self._ws)
+        if not ignore_backoff and time.monotonic() < self._ws_retry_after:
+            return
+        await self._maybe_refresh_token()
+        was_retry = False
+        async with self._ws_lock:
+            if self.ws_connected:
+                return
+            if not ignore_backoff and time.monotonic() < self._ws_retry_after:
+                return
+            was_retry = await self._connect_ws_locked()
+        # Definition wait is outside the lock so an arm/disarm/bypass that
+        # arrives now can send on the new socket, as it could before.
+        try:
+            await asyncio.sleep(WS_RESPONSE_TIMEOUT)
+        except asyncio.CancelledError:
+            self._drop_ws(self._ws)
+            raise
+        if not self.ws_connected:
+            self._drop_ws(self._ws)
+            raise AlulaApiError("WebSocket closed while connecting")
+        self._reset_backoff()
+        if was_retry:
+            _LOGGER.info("Alula WebSocket reconnected")
+        else:
+            _LOGGER.debug("Alula WebSocket connected and subscribed")
+        if was_retry and self.on_ws_connect is not None:
+            try:
+                self.on_ws_connect()
+            except Exception as exc:  # never let a callback kill the reconnect
+                _LOGGER.debug("on_ws_connect callback failed: %s", safe_error_text(exc))
+
+    async def _connect_ws_locked(self) -> bool:
+        """Open and subscribe. Caller holds ``_ws_lock``.
+
+        True when this call is recovering a dropped socket.
+        """
         if not self._panel_id:
             raise AlulaApiError("Panel ID unknown — call get_panel_status() first")
+        was_retry = (
+            self._ws_backoff != WS_RECONNECT_MIN or self._ws_retry_after > 0.0
+        )
+        await self._discard_current_socket()
 
+        # Token stays in the URL only. Log the endpoint, never the query.
         ws_url = f"{self._ws_url}?access_token={self._access_token}"
         _LOGGER.debug("Connecting Alula WebSocket: %s", self._ws_url)
-        self._ws_ready = asyncio.Event()
-        self._ws = await self._get_session().ws_connect(
-            ws_url,
-            timeout=aiohttp.ClientWSTimeout(ws_close=WS_CONNECT_TIMEOUT),
-        )
-        self._ws_task = asyncio.create_task(
-            self._ws_receive_loop(), name="alula-ws-recv"
-        )
+        ready = asyncio.Event()
+        self._ws_ready = ready
+        ws: aiohttp.ClientWebSocketResponse | None = None
+        try:
+            ws = await self._get_session().ws_connect(
+                ws_url,
+                timeout=aiohttp.ClientWSTimeout(ws_close=WS_CONNECT_TIMEOUT),
+            )
+            self._ws = ws
+            self._ws_task = asyncio.create_task(
+                self._ws_receive_loop(ws), name="alula-ws-recv"
+            )
+            self._silence_task(self._ws_task)
 
-        # Wait for the server's "ready" message before subscribing
-        await asyncio.wait_for(self._ws_ready.wait(), timeout=WS_CONNECT_TIMEOUT)
+            # Wait for the server's "ready" message before subscribing
+            await asyncio.wait_for(ready.wait(), timeout=WS_CONNECT_TIMEOUT)
+            await self._subscribe_channels(self._panel_id)
+        except asyncio.CancelledError:
+            self._fail_connect(ws)
+            raise
+        except Exception:
+            self._fail_connect(ws)
+            raise
+        return was_retry
 
-        # Subscribe to device.status, device.helix, and device.keypad
+    def _fail_connect(self, ws: object) -> None:
+        """Drop a half-open socket and make sure a retry is scheduled."""
+        target = ws if ws is not None else self._ws
+        if target is not None:
+            self._drop_ws(target)
+        if self._shutting_down or self.ws_connected:
+            return
+        self._arm_backoff()
+        self._schedule_reconnect()
+
+    async def _subscribe_channels(self, panel_id: str) -> None:
+        """Subscribe and request the panel definition. Same payloads as before."""
         for channel in ("device.status", "device.helix", "device.keypad"):
             await self._ws_send({
                 "channel": channel,
                 "id": str(uuid.uuid4()),
-                "subscribe": {"deviceId": self._panel_id},
+                "subscribe": {"deviceId": panel_id},
             })
 
         # Enable virtual keypad push stream (triggers virtualKeypadOutput events)
@@ -462,7 +666,7 @@ class AlulaClient:
             "id": str(uuid.uuid4()),
             "send": {
                 "cmdrsp": "virtualKeypadInput",
-                "deviceId": self._panel_id,
+                "deviceId": panel_id,
                 "payload": {"enable": True},
                 "requestId": str(uuid.uuid4()),
             },
@@ -474,7 +678,7 @@ class AlulaClient:
             "id": str(uuid.uuid4()),
             "send": {
                 "cmdrsp": "requestMfd",
-                "deviceId": self._panel_id,
+                "deviceId": panel_id,
                 "payload": [
                     {"name": "panelDefinition"},
                     {"name": "highestUsedIndexes"},
@@ -484,28 +688,40 @@ class AlulaClient:
             },
         })
 
-        # Allow panel time to respond with definition/indexes before zone requests
-        await asyncio.sleep(WS_RESPONSE_TIMEOUT)
+    async def _ws_receive_loop(self, ws: aiohttp.ClientWebSocketResponse) -> None:
+        """Background task: read WebSocket messages and dispatch them.
 
-        _LOGGER.debug("Alula WebSocket connected and subscribed")
-
-    async def _ws_receive_loop(self) -> None:
-        """Background task: read WebSocket messages and dispatch them."""
+        Any exit (server close, a closing transport, timeout) drops this
+        socket. Leaving it in place is what made later polls reuse a
+        transport aiohttp still reported as open.
+        """
         try:
-            async for msg in self._ws:
+            async for msg in ws:
                 if msg.type == aiohttp.WSMsgType.TEXT:
                     await self._handle_ws_message(msg.json())
                 elif msg.type == aiohttp.WSMsgType.ERROR:
-                    _LOGGER.warning("Alula WebSocket error: %s", self._ws.exception())
+                    detail = ws.exception() if hasattr(ws, "exception") else msg.data
+                    _LOGGER.warning(
+                        "Alula WebSocket error: %s",
+                        safe_error_text(detail) if isinstance(detail, BaseException)
+                        else detail,
+                    )
                     break
-                elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED):
+                elif msg.type in (
+                    aiohttp.WSMsgType.CLOSE,
+                    aiohttp.WSMsgType.CLOSING,
+                    aiohttp.WSMsgType.CLOSED,
+                ):
                     break
         except asyncio.CancelledError:
-            pass
+            raise
         except Exception as exc:
-            _LOGGER.warning("Alula WebSocket receive loop died: %s", exc)
+            _LOGGER.warning(
+                "Alula WebSocket receive loop died: %s", safe_error_text(exc)
+            )
         finally:
             _LOGGER.debug("Alula WebSocket receive loop exited")
+            self._drop_ws(ws)
 
     async def _handle_ws_message(self, msg: dict) -> None:
         """Dispatch an incoming WebSocket message."""
@@ -1268,6 +1484,125 @@ class AlulaClient:
             )
         return self._session
 
+    async def _reset_http_session(self) -> None:
+        """Close the HTTP session so the next call opens a fresh connector."""
+        session = self._session
+        self._session = None
+        if session is None or getattr(session, "closed", False):
+            return
+        try:
+            await session.close()
+        except Exception as exc:
+            _LOGGER.debug("Alula HTTP session close failed: %s", safe_error_text(exc))
+
+    async def _discard_current_socket(self) -> None:
+        """Drop a leftover socket without scheduling a reconnect."""
+        ws = self._ws
+        task = self._ws_task
+        self._ws = None
+        self._ws_task = None
+        if (
+            task is not None
+            and task is not asyncio.current_task()
+            and not task.done()
+        ):
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        _abort_ws(ws)
+
+    def _drop_ws(self, ws: object) -> None:
+        """Close ``ws`` and forget it if it is still the current socket.
+
+        Called from the receive loop and from a failed send. A closing
+        transport must not stay referenced: aiohttp reports it as not closed,
+        and every later write raises ``Cannot write to closing transport``.
+        """
+        if ws is None:
+            return
+        current = self._ws is ws
+        if current:
+            self._ws = None
+            task = self._ws_task
+            self._ws_task = None
+            if (
+                task is not None
+                and task is not asyncio.current_task()
+                and not task.done()
+            ):
+                task.cancel()
+        _abort_ws(ws)
+        if current and not self._shutting_down:
+            self._arm_backoff()
+            self._schedule_reconnect()
+
+    def _arm_backoff(self) -> None:
+        if self._shutting_down:
+            return
+        if time.monotonic() < self._ws_retry_after:
+            return
+        delay = self._ws_backoff
+        self._ws_retry_after = time.monotonic() + delay
+        self._ws_backoff = min(delay * 2, WS_RECONNECT_MAX)
+        _LOGGER.info("Alula WebSocket disconnected; reconnecting in %.0f s", delay)
+
+    def _reset_backoff(self) -> None:
+        self._ws_backoff = WS_RECONNECT_MIN
+        self._ws_retry_after = 0.0
+
+    def _schedule_reconnect(self) -> None:
+        if self._shutting_down:
+            return
+        task = self._reconnect_task
+        if task is not None and not task.done():
+            return
+        self._reconnect_task = asyncio.create_task(
+            self._reconnect_loop(), name="alula-ws-reconnect"
+        )
+        self._silence_task(self._reconnect_task)
+
+    async def _reconnect_loop(self) -> None:
+        """Keep trying until the socket is usable or the client is closed."""
+        while not self._shutting_down:
+            delay = self._ws_retry_after - time.monotonic()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            if self._shutting_down or self.ws_connected:
+                return
+            try:
+                await self.connect_ws(ignore_backoff=True)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                _LOGGER.warning(
+                    "Alula WebSocket reconnect failed: %s", safe_error_text(exc)
+                )
+                # connect_ws arms this too; a miss there must not tight-loop.
+                self._arm_backoff()
+                continue
+            if self.ws_connected:
+                return
+
+    async def _cancel_task(self, task: asyncio.Task | None) -> None:
+        if task is None or task.done() or task is asyncio.current_task():
+            return
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
+
+    @staticmethod
+    def _silence_task(task: asyncio.Task) -> None:
+        def _done(finished: asyncio.Task) -> None:
+            if finished.cancelled():
+                return
+            exc = finished.exception()
+            if exc is not None:
+                _LOGGER.debug(
+                    "Alula background task ended: %s", safe_error_text(exc)
+                )
+
+        task.add_done_callback(_done)
+
     def _auth_headers(self) -> dict[str, str]:
         if not self._access_token:
             raise AlulaAuthError("Not authenticated — call login() first")
@@ -1275,14 +1610,29 @@ class AlulaClient:
 
     async def _get(self, url: str) -> Any:
         headers = {**self._auth_headers(), "Accept": "application/json"}
-        async with self._get_session().get(url, headers=headers) as resp:
-            return await self._handle_response(resp)
+        try:
+            async with self._get_session().get(url, headers=headers) as resp:
+                return await self._handle_response(resp)
+        except asyncio.CancelledError:
+            raise
+        except (AlulaAuthError, AlulaApiError):
+            raise
+        except (aiohttp.ClientError, TimeoutError, OSError) as err:
+            await self._reset_http_session()
+            self.drop_failed_socket()
+            raise AlulaApiError(
+                f"Alula request failed: {safe_error_text(err)}"
+            ) from err
 
     async def _ensure_ws(self) -> None:
-        """Connect WebSocket if not already open."""
+        """Connect WebSocket if not already open.
+
+        Commands (arm, disarm, bypass) use this and reconnect immediately,
+        ignoring the background poll's backoff.
+        """
         await self._maybe_refresh_token()
-        if self._ws is None or self._ws.closed:
-            await self.connect_ws()
+        if not self.ws_connected:
+            await self.connect_ws(ignore_backoff=True)
 
     def _arm_ids(self, msg: dict) -> set[str]:
         ids: set[str] = set()
@@ -1355,7 +1705,13 @@ class AlulaClient:
         )
 
     async def _ws_send(self, msg: dict, *, arm_trace: bool = False) -> None:
-        if self._ws is None or self._ws.closed:
+        ws = self._ws
+        task = self._ws_task
+        usable = _socket_usable(ws) and (task is None or not task.done())
+        if not usable:
+            # A failed write must not leave this object for the next poll.
+            if ws is not None:
+                self._drop_ws(ws)
             raise AlulaApiError("WebSocket not connected")
         redacted = _redact(msg)
         if arm_trace:
@@ -1366,10 +1722,15 @@ class AlulaClient:
         else:
             _LOGGER.debug("WS >>>: %s", redacted)
         try:
-            await self._ws.send_json(msg)
+            await ws.send_json(msg)
+        except asyncio.CancelledError:
+            if arm_trace:
+                self._drop_arm_command(msg)
+            raise
         except Exception:
             if arm_trace:
                 self._drop_arm_command(msg)
+            self._drop_ws(ws)
             raise
 
     @staticmethod
